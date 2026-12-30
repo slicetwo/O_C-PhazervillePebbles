@@ -25,8 +25,12 @@
  *   TR2 (gate)     -> Deja Vu lock: while high, the loop is frozen
  *   CV1            -> Spread modulation
  *   CV2            -> Deja Vu modulation
- *   Out A          -> X: random voltage (spread / bias / steps)
- *   Out B          -> T: Bernoulli trigger (fires with probability T%)
+ *   Out A / Out B  -> each set to CV or Trig on page 3:
+ *                       CV   = X: random voltage (spread / bias / steps)
+ *                       Trig = T: coin-flip trigger (fires with probability T%)
+ *
+ * Each output has its own random loop, so two CV outputs give two different
+ * voltages and two Trig outputs give two independent coin flips.
  *
  * Like Marbles, the loop stores *raw* random numbers and the X/T controls are
  * applied on playback, so turning Spread/Bias/Steps/T% reshapes a locked loop.
@@ -44,10 +48,12 @@ class Pebbles : public HemisphereApplet {
   enum PebblesCursor {
     SPREAD, BIAS, STEPS, DEJAVU,   // page 1: X + Deja Vu
     LENGTH, T_PROB, RANGE, X_CLK,  // page 2: loop + T
-    SCALE, ROOT,                   // page 3: quantizer
+    SCALE, ROOT, MODE_A, MODE_B,   // page 3: quantizer + output modes
 
-    CURSOR_LAST = ROOT
+    CURSOR_LAST = MODE_B
   };
+
+  enum OutMode : uint8_t { MODE_CV, MODE_TRIG };
 
   static constexpr int MAX_LENGTH = 16;
 
@@ -63,13 +69,15 @@ private:
   int8_t t_prob;    // 0..100
   int8_t range;     // 1..5 octaves
   bool x_clk_t;     // false: X updates on every clock; true: only when T fires
+  uint8_t out_mode[2]; // MODE_CV or MODE_TRIG for each output
 
   // --- Runtime state (not saved)
-  uint16_t x_loop[MAX_LENGTH]; // raw uniform random values
-  uint8_t t_loop[MAX_LENGTH];  // raw uniform random values for T
+  // one independent random stream per output
+  uint16_t x_loop[2][MAX_LENGTH]; // raw uniform random values for X
+  uint8_t t_loop[2][MAX_LENGTH];  // raw uniform random values for T
   int step;
-  int x_target;                // CV the output is moving to
-  int32_t x_current;           // slewed output, 16.16 fixed point
+  int x_target[2];                // CV each output is moving to
+  int32_t x_current[2];           // slewed output, 16.16 fixed point
   int spread_mod;              // spread incl. CV, for display/playback
   int dejavu_mod;              // dejavu incl. CV / lock gate
   bool locked;
@@ -85,14 +93,18 @@ private:
     return (x < 0) ? c + x * c : c + x * (1.0f - c);   // 0..1, skewed by bias
   }
 
-  bool TFires(int s) const {
-    return t_loop[s] < (t_prob * 256 / 100) + (t_prob == 100);
+  bool TFires(int ch, int s) const {
+    return t_loop[ch][s] < (t_prob * 256 / 100) + (t_prob == 100);
   }
 
   void Reseed(int s) {
-    x_loop[s] = random(0, 0x10000);
-    t_loop[s] = random(0, 0x100);
+    for (int ch = 0; ch < 2; ++ch) {
+      x_loop[ch][s] = random(0, 0x10000);
+      t_loop[ch][s] = random(0, 0x100);
+    }
   }
+
+  char OutName(int ch) const { return 'A' + io_offset + ch; }
 
   void DrawParam(int row, const char* label, int value, PebblesCursor c, const char* help) {
     int y = 14 + row * 10;
@@ -102,6 +114,7 @@ private:
   }
 
   void DrawLoop();
+  void DrawStrip(int ch, int y);
 };
 
 // ---------------------------------------------------------------------------
@@ -116,10 +129,14 @@ FLASHMEM void Pebbles::Start() {
   t_prob = 50;
   range = 2;
   x_clk_t = false;
+  out_mode[0] = MODE_CV;
+  out_mode[1] = MODE_TRIG;
 
   step = 0;
-  x_target = 0;
-  x_current = 0;
+  for (int ch = 0; ch < 2; ++ch) {
+    x_target[ch] = 0;
+    x_current[ch] = 0;
+  }
   locked = false;
   for (int i = 0; i < MAX_LENGTH; ++i) Reseed(i);
 }
@@ -131,50 +148,69 @@ void Pebbles::Controller() {
   dejavu_mod = locked ? 100
              : constrain(dejavu + Proportion(DetentedIn(1), HEMISPHERE_MAX_INPUT_CV, 100), 0, 100);
 
-  if (Clock(0)) {
+  bool clocked = Clock(0);
+  if (clocked) {
     step = (step + 1) % length;
 
     // Deja Vu: maybe replace this step with fresh randomness
     if (random(0, 100) >= dejavu_mod) Reseed(step);
+  }
 
-    // T: Bernoulli trigger
-    bool fire = TFires(step);
-    if (fire) ClockOut(1);
-
-    // X: new voltage
-    if (!x_clk_t || fire) {
-      int cv = Shape(x_loop[step], spread_mod) * (range * ONE_OCTAVE);
-      if (steps > 50) cv = Quantize(0, cv, GetRootNote(0));
-      x_target = cv;
+  for (int ch = 0; ch < 2; ++ch) {
+    if (out_mode[ch] == MODE_TRIG) {
+      // T: coin-flip trigger
+      if (clocked && TFires(ch, step)) ClockOut(ch);
+      continue;
     }
-  }
 
-  // Steps < 50: one-pole slew toward the target (16.16 fixed point)
-  int32_t target_fp = x_target << 16;
-  if (steps < 50) {
-    // coefficient from 16/65536 (~0.25 s) up to 4096/65536 (~1 ms)
-    int64_t k = 16 << (steps / 6);
-    x_current += (int32_t)(((int64_t)(target_fp - x_current) * k) >> 16);
-  } else {
-    x_current = target_fp;
-  }
+    // X: random voltage
+    if (clocked && (!x_clk_t || TFires(ch, step))) {
+      int cv = Shape(x_loop[ch][step], spread_mod) * (range * ONE_OCTAVE);
+      if (steps > 50) cv = Quantize(ch, cv, GetRootNote(0));
+      x_target[ch] = cv;
+    }
 
-  Out(0, x_current >> 16);
+    // Steps < 50: one-pole slew toward the target (16.16 fixed point)
+    int32_t target_fp = x_target[ch] << 16;
+    if (steps < 50) {
+      // coefficient from 16/65536 (~0.25 s) up to 4096/65536 (~1 ms)
+      int64_t k = 16 << (steps / 6);
+      x_current[ch] += (int32_t)(((int64_t)(target_fp - x_current[ch]) * k) >> 16);
+    } else {
+      x_current[ch] = target_fp;
+    }
+    Out(ch, x_current[ch] >> 16);
+  }
 }
 
-FLASHMEM void Pebbles::DrawLoop() {
-  // 16 columns, 4px each: bar height = X value, dot on top = T fires
+// One 5px-high strip per output, 16 columns of 4px.
+// CV output: bar height = X value. Trig output: block = T fires.
+// Filled = the step playing now; single dot = step past the loop length.
+FLASHMEM void Pebbles::DrawStrip(int ch, int y) {
   for (int i = 0; i < MAX_LENGTH; ++i) {
     int x = i * 4;
     if (i >= length) {
-      gfxPixel(x + 1, 62);
+      gfxPixel(x + 1, y + 3);
       continue;
     }
-    int h = 1 + (int)(Shape(x_loop[i], spread_mod) * 7.0f);  // 1..8
-    if (i == step) gfxRect(x, 63 - h, 3, h);
-    else gfxFrame(x, 63 - h, 3, h);
-    if (TFires(i)) gfxPixel(x + 1, 53);
+    int h;
+    if (out_mode[ch] == MODE_CV) {
+      h = 1 + (int)(Shape(x_loop[ch][i], spread_mod) * 3.0f);  // 1..4
+    } else {
+      if (!TFires(ch, i)) {
+        if (i == step) gfxPixel(x + 1, y + 3);
+        continue;
+      }
+      h = 4;
+    }
+    if (i == step) gfxRect(x, y + 4 - h, 3, h);
+    else gfxFrame(x, y + 4 - h, 3, h);
   }
+}
+
+FLASHMEM void Pebbles::DrawLoop() {
+  DrawStrip(0, 54); // first output, rows 54..57
+  DrawStrip(1, 59); // second output, rows 59..62
 }
 
 FLASHMEM void Pebbles::View() {
@@ -199,7 +235,14 @@ FLASHMEM void Pebbles::View() {
     gfxPrint(1, 25, "Root");
     gfxPrint(40, 25, OC::Strings::note_names_unpadded[GetRootNote(0)]);
     if (cursor == ROOT) gfxCursor(40, 33, 13, "Root");
-    gfxPrint(1, 37, steps > 50 ? "(Qnt on)" : "(Qnt off)");
+    for (int ch = 0; ch < 2; ++ch) {
+      int y = 35 + ch * 10;
+      gfxPrint(1, y, "Out ");
+      char name[2] = { OutName(ch), 0 };
+      gfxPrint(name);
+      gfxPrint(34, y, out_mode[ch] == MODE_CV ? "CV" : "Trig");
+      if (cursor == MODE_A + ch) gfxCursor(34, y + 8, 25, ch ? "Out 2 mode" : "Out 1 mode");
+    }
   }
 
   DrawLoop();
@@ -220,8 +263,17 @@ FLASHMEM void Pebbles::OnEncoderMove(int direction) {
     case T_PROB: t_prob = constrain(t_prob + direction, 0, 100); break;
     case RANGE:  range  = constrain(range + direction, 1, 5); break;
     case X_CLK:  x_clk_t = !x_clk_t; break;
-    case SCALE:  NudgeScale(0, direction); break;
-    case ROOT:   SetRootNote(0, constrain(GetRootNote(0) + direction, 0, 11)); break;
+    case SCALE:  NudgeScale(0, direction); SetScale(1, GetScale(0)); break;
+    case ROOT:
+      SetRootNote(0, constrain(GetRootNote(0) + direction, 0, 11));
+      SetRootNote(1, GetRootNote(0));
+      break;
+    case MODE_A:
+    case MODE_B: {
+      uint8_t& m = out_mode[cursor - MODE_A];
+      m = (m == MODE_CV) ? MODE_TRIG : MODE_CV;
+      break;
+    }
   }
 }
 
@@ -237,6 +289,8 @@ uint64_t Pebbles::OnDataRequest() {
   Pack(data, PackLocation{42, 1}, x_clk_t);
   Pack(data, PackLocation{43, 8}, GetScale(0));
   Pack(data, PackLocation{51, 4}, GetRootNote(0));
+  Pack(data, PackLocation{55, 1}, out_mode[0]);
+  Pack(data, PackLocation{56, 1}, out_mode[1]);
   return data;
 }
 
@@ -251,6 +305,10 @@ void Pebbles::OnDataReceive(uint64_t data) {
   x_clk_t = Unpack(data, PackLocation{42, 1});
   SetScale(0, Unpack(data, PackLocation{43, 8}));
   SetRootNote(0, Unpack(data, PackLocation{51, 4}));
+  SetScale(1, GetScale(0));          // both outputs quantize to the same scale
+  SetRootNote(1, GetRootNote(0));
+  out_mode[0] = Unpack(data, PackLocation{55, 1});
+  out_mode[1] = Unpack(data, PackLocation{56, 1});
 }
 
 void Pebbles::SetHelp() {
@@ -259,8 +317,8 @@ void Pebbles::SetHelp() {
   help[HELP_DIGITAL2] = "Lock";
   help[HELP_CV1]      = "Spread";
   help[HELP_CV2]      = "Deja Vu";
-  help[HELP_OUT1]     = "X";
-  help[HELP_OUT2]     = "T";
+  help[HELP_OUT1]     = out_mode[0] == MODE_CV ? "X CV" : "T Trig";
+  help[HELP_OUT2]     = out_mode[1] == MODE_CV ? "X CV" : "T Trig";
   help[HELP_EXTRA1]   = "Steps<50 slew >50 qnt";
   help[HELP_EXTRA2]   = "DjVu 100 = locked";
   //                    "---------------------" <-- Extra text size guide
